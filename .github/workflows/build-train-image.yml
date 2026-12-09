@@ -1,0 +1,58 @@
+# GitHub Actions workflow TEMPLATE for building the training image.
+# Copy to .github/workflows/build-train-image.yml in a PRIVATE repo that
+# also contains Dockerfile.train + entrypoint_train.sh (this folder).
+# Rationale (PHASE5-TRAINPREP.md): the VM has no Docker and only ~7.5 GB
+# of disk, so it cannot build a torch image. CI builds it and pushes to
+# GHCR; SaladCloud pulls from GHCR (supported registry, 35 GB limit).
+# The image contains NO secrets and NO dataset: inputs arrive at runtime
+# via presigned URLs, so the package may even stay public, but private is
+# the default recommendation (character-training setup is not public info).
+name: build-train-image
+on:
+  workflow_dispatch:
+  push:
+    paths: [Dockerfile.train, entrypoint_train.sh]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      # GitHub-hosted runners run out of disk pulling the CUDA base image
+      # (run #2, 2026-12-07: "No space left on device" during FROM pull).
+      # Free the preinstalled toolchains we do not use before building.
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo docker image prune --all --force || true
+          df -h
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile.train
+          push: true
+          tags: ghcr.io/komoni/sd-train-manga:0.3.0
+      # Record the compressed size against Salad's 35 GB limit.
+      # Plain inspect prints only digests; --format with the manifest
+      # JSON includes per-layer sizes (the compressed sizes Salad's
+      # 35 GB limit refers to). Sum .layers[].size from the output.
+      - name: image size
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          docker buildx imagetools inspect ghcr.io/komoni/sd-train-manga:0.3.0 || true
+          # imagetools --format .Manifest returns only descriptors, never
+          # the layer list (runs #4/#5 findings). Fetch the amd64 manifest
+          # body from the GHCR registry API instead and sum layer sizes.
+          REG_TOKEN=$(curl -fsSL -u "komoni:${GH_TOKEN}" "https://ghcr.io/token?service=ghcr.io&scope=repository:komoni/sd-train-manga:pull" | jq -r .token)
+          AMD64_DIGEST=$(curl -fsSL -H "Authorization: Bearer ${REG_TOKEN}" -H "Accept: application/vnd.oci.image.index.v1+json" https://ghcr.io/v2/komoni/sd-train-manga/manifests/0.3.0 | jq -r '.manifests[] | select(.platform.architecture=="amd64") | .digest')
+          echo "amd64 manifest: $AMD64_DIGEST"
+          curl -fsSL -H "Authorization: Bearer ${REG_TOKEN}" -H "Accept: application/vnd.oci.image.manifest.v1+json" "https://ghcr.io/v2/komoni/sd-train-manga/manifests/${AMD64_DIGEST}" | jq '{config_size: .config.size, layer_sizes: [.layers[].size], total_compressed_bytes: ([.layers[].size] | add)}'

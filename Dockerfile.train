@@ -1,0 +1,56 @@
+# Phase5 training image: sd-scripts (kohya-ss) on SaladCloud
+# Design: PHASE5-TRAINPREP.md (2026-12-07). NOT the ComfyUI inference image.
+#
+# Base choice: reuse the Salad-proven comfyui-api runtime image.
+#  - It already carries torch 2.8.0 + CUDA 12.8 runtime and is known to pull
+#    and run on Salad nodes (phase 2/3/4 verified), so the delta layer is
+#    only sd-scripts + its pip requirements (no second torch install).
+#  - Salad image size limit is 35 GB (compressed, docs.salad.com
+#    container-registries page, checked 2026-12-07). This base was ~3.25 GB
+#    in phase 2 notes; sd-scripts + requirements add well under 2 GB, so
+#    the expected total is ~5 GB, far below the limit. Verify the real
+#    compressed size at first CI build and record it in PHASE5-TRAINPREP.md.
+FROM ghcr.io/saladtechnologies/comfyui-api:comfy0.7.0-api1.16.1-torch2.8.0-cuda12.8-runtime
+
+USER root
+WORKDIR /opt/train
+
+# sd-scripts is pinned. PHASE5-PLAN records Post-Hoc EMA as a feature of
+# sd-scripts v0.13.1 (2026-11-23); the build MUST fail if the pinned ref
+# does not provide sdxl_train_network.py (checked below). Bump the pin
+# deliberately, never float on main.
+ARG SD_SCRIPTS_REF=v0.13.1
+ARG SD_SCRIPTS_REPO=https://github.com/kohya-ss/sd-scripts.git
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends git curl ca-certificates \
+ && rm -rf /var/lib/apt/lists/* \
+ && git clone --depth 1 --branch "${SD_SCRIPTS_REF}" "${SD_SCRIPTS_REPO}" /opt/train/sd-scripts \
+ && test -f /opt/train/sd-scripts/sdxl_train_network.py
+
+# PyTorch is already in the base image; sd-scripts requirements.txt does
+# not pin torch (upstream design), so install requirements only, plus
+# bitsandbytes (for adamw8bit) which upstream lists in requirements.
+# NOTE: requirements.txt ends with `-e .` (editable install of sd-scripts
+# itself), which pip resolves relative to the CURRENT directory. The
+# install must therefore run from inside the sd-scripts directory;
+# running it from /opt/train failed the first CI build (run #1,
+# 2026-12-07: "file:///opt/train ... does not appear to be a Python
+# project").
+RUN cd /opt/train/sd-scripts \
+ && pip install --no-cache-dir -r requirements.txt \
+ && pip install --no-cache-dir boto3==1.35.* \
+ && python3 -c "import torch; print('torch', torch.__version__, 'cuda', torch.version.cuda)"
+
+# Non-interactive accelerate config, baked in: single machine, no
+# distributed training, bf16 mixed precision (matches train params).
+RUN mkdir -p /root/.cache/huggingface/accelerate \
+ && printf 'compute_environment: LOCAL_MACHINE\ndebug: false\ndistributed_type: "NO"\ndowncast_bf16: "no"\nenable_cpu_affinity: false\ngpu_ids: all\nmachine_rank: 0\nmain_training_function: main\nmixed_precision: bf16\nnum_machines: 1\nnum_processes: 1\nrdzv_backend: static\nsame_network: true\ntpu_env: []\ntpu_use_cluster: false\ntpu_use_sudo: false\nuse_cpu: false\n' \
+      > /root/.cache/huggingface/accelerate/default_config.yaml
+
+COPY entrypoint_train.sh /opt/train/entrypoint_train.sh
+RUN chmod +x /opt/train/entrypoint_train.sh
+
+# No HTTP server: this is a batch job. Salad liveness/readiness probes
+# must be disabled in the container-group payload (see train_runner.py).
+ENTRYPOINT ["/opt/train/entrypoint_train.sh"]
