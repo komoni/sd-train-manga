@@ -39,7 +39,7 @@ jobs:
           context: .
           file: Dockerfile.train
           push: true
-          tags: ghcr.io/komoni/sd-train-manga:0.3.0
+          tags: ghcr.io/komoni/sd-train-manga:0.4.0
       # Record the compressed size against Salad's 35 GB limit.
       # Plain inspect prints only digests; --format with the manifest
       # JSON includes per-layer sizes (the compressed sizes Salad's
@@ -48,11 +48,11 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          docker buildx imagetools inspect ghcr.io/komoni/sd-train-manga:0.3.0 || true
+          docker buildx imagetools inspect ghcr.io/komoni/sd-train-manga:0.4.0 || true
           # imagetools --format .Manifest returns only descriptors, never
           # the layer list (runs #4/#5 findings). Fetch the amd64 manifest
           # body from the GHCR registry API instead and sum layer sizes.
           REG_TOKEN=$(curl -fsSL -u "komoni:${GH_TOKEN}" "https://ghcr.io/token?service=ghcr.io&scope=repository:komoni/sd-train-manga:pull" | jq -r .token)
-          AMD64_DIGEST=$(curl -fsSL -H "Authorization: Bearer ${REG_TOKEN}" -H "Accept: application/vnd.oci.image.index.v1+json" https://ghcr.io/v2/komoni/sd-train-manga/manifests/0.3.0 | jq -r '.manifests[] | select(.platform.architecture=="amd64") | .digest')
+          AMD64_DIGEST=$(curl -fsSL -H "Authorization: Bearer ${REG_TOKEN}" -H "Accept: application/vnd.oci.image.index.v1+json" https://ghcr.io/v2/komoni/sd-train-manga/manifests/0.4.0 | jq -r '.manifests[] | select(.platform.architecture=="amd64") | .digest')
           echo "amd64 manifest: $AMD64_DIGEST"
           curl -fsSL -H "Authorization: Bearer ${REG_TOKEN}" -H "Accept: application/vnd.oci.image.manifest.v1+json" "https://ghcr.io/v2/komoni/sd-train-manga/manifests/${AMD64_DIGEST}" | jq '{config_size: .config.size, layer_sizes: [.layers[].size], total_compressed_bytes: ([.layers[].size] | add)}'

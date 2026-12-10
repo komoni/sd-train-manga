@@ -95,6 +95,12 @@
 #     success path is sequential: upload_outputs && write_done).
 set -uo pipefail
 
+# [0.4.0] Presence capture for the single-char mode fail-closed checks
+# in main(). Pure additions: the legacy two-character path never reads
+# these, and no default below is changed by them.
+ENV_GIVEN_DEFAULT_TOTAL_BUDGET_SEC="${DEFAULT_TOTAL_BUDGET_SEC+yes}"
+ENV_GIVEN_BILLING_DEADLINE_EPOCH="${BILLING_DEADLINE_EPOCH+yes}"
+
 WORK=/workspace/train
 LOG="$WORK/logs/train.log"
 START_AT=$(date +%s)
@@ -1421,7 +1427,76 @@ main() {
   python3 -c "import torch; print('[train] torch', torch.__version__, 'cuda_available', torch.cuda.is_available())" \
     || fail "torch init" 3
 
+  # [0.4.0] Single-char mode (SINGLE_CHAR_ID set): fail-closed
+  # validation BEFORE anything is fetched or trained. When
+  # SINGLE_CHAR_ID is unset this whole block is skipped and the
+  # legacy two-character path below runs unchanged.
+  if [ -n "${SINGLE_CHAR_ID:-}" ]; then
+    echo "[train] entrypoint_version=0.4.0 single_char_id=$SINGLE_CHAR_ID image_digest=${IMAGE_DIGEST:-unset}"
+    case "$SINGLE_CHAR_ID" in
+      *[!a-z0-9]*|'')
+        echo "[train] ERROR SINGLE_CHAR_ID must be lowercase alnum: $SINGLE_CHAR_ID"
+        upload_failed_marker "bad SINGLE_CHAR_ID" || true
+        exit 41 ;;
+    esac
+    if [ -n "${INPUT_CHAR1_URL:-}" ] || [ -n "${INPUT_CHAR2_URL:-}" ]; then
+      echo "[train] ERROR INPUT_CHAR1_URL/INPUT_CHAR2_URL set together with SINGLE_CHAR_ID"
+      upload_failed_marker "conflicting char inputs" || true
+      exit 41
+    fi
+    sc_upper=$(printf '%s' "$SINGLE_CHAR_ID" | tr '[:lower:]' '[:upper:]')
+    sc_ds_var="INPUT_${sc_upper}_URL"
+    sc_missing=""
+    eval "sc_ds_url=\${$sc_ds_var:-}"
+    [ -n "$sc_ds_url" ] || sc_missing="$sc_missing $sc_ds_var"
+    [ -n "${EXPECTED_BASE_SHA256:-}" ] || sc_missing="$sc_missing EXPECTED_BASE_SHA256"
+    [ -n "${ENV_GIVEN_DEFAULT_TOTAL_BUDGET_SEC:-}" ] || sc_missing="$sc_missing DEFAULT_TOTAL_BUDGET_SEC"
+    [ -n "${ENV_GIVEN_BILLING_DEADLINE_EPOCH:-}" ] || sc_missing="$sc_missing BILLING_DEADLINE_EPOCH"
+    [ -n "${STARTED_HEAD_URL:-}" ] || sc_missing="$sc_missing STARTED_HEAD_URL"
+    [ -n "${STARTED_PUT_URL:-}" ] || sc_missing="$sc_missing STARTED_PUT_URL"
+    if [ -n "$sc_missing" ]; then
+      echo "[train] ERROR single-char mode missing required env:$sc_missing"
+      upload_failed_marker "single-char required env missing" || true
+      exit 41
+    fi
+    # Restart detection: if the started marker already exists, a
+    # previous container already began this run (e.g. Salad moved the
+    # workload to another machine). NEVER retrain from scratch: fail
+    # (fail() still salvages whatever the previous container uploaded).
+    sc_started_code=$(head_status "$STARTED_HEAD_URL")
+    if [ "$sc_started_code" = "200" ]; then
+      fail "single-char run already started (restart detected); refusing to retrain" 19
+    fi
+    if [ "$sc_started_code" != "404" ]; then
+      fail "single-char started-marker check inconclusive (HTTP $sc_started_code); fail-closed" 19
+    fi
+    mkdir -p "$WORK/inputs"
+    printf '{"run_id":"%s","single_char_id":"%s","started_at":"%s"}\n' \
+      "${RUN_ID:-unknown}" "$SINGLE_CHAR_ID" "$(date -u +%FT%TZ)" > "$WORK/inputs/started.json"
+    upload_one "$WORK/inputs/started.json" "$STARTED_PUT_URL" \
+      || fail "single-char started marker upload" 19
+    echo "[train] single-char started marker written"
+  fi
+
   # --- inputs -------------------------------------------------------------
+  if [ -n "${SINGLE_CHAR_ID:-}" ]; then
+    # [0.4.0] single-char inputs: base (with sha256 verification) and
+    # ONLY this character's dataset. The toml is used verbatim: the
+    # entrypoint never writes or regenerates it, and image_dir must
+    # point at this character's data dir.
+    fetch "${INPUT_BASE_URL:-}" "$WORK/inputs/base.safetensors" || fail "base model fetch" 10
+    sc_base_sha=$(sha256sum "$WORK/inputs/base.safetensors" | cut -d' ' -f1)
+    echo "[train] base_sha256=$sc_base_sha"
+    if [ "$sc_base_sha" != "$EXPECTED_BASE_SHA256" ]; then
+      fail "base sha256 mismatch (got $sc_base_sha)" 17
+    fi
+    fetch "$sc_ds_url" "$WORK/inputs/$SINGLE_CHAR_ID.tar.gz" || fail "single dataset fetch" 11
+    mkdir -p "$WORK/data/$SINGLE_CHAR_ID"
+    tar -xzf "$WORK/inputs/$SINGLE_CHAR_ID.tar.gz" -C "$WORK/data/$SINGLE_CHAR_ID" || fail "single untar" 14
+    cp "$WORK/data/$SINGLE_CHAR_ID/dataset.toml" "$WORK/data/${SINGLE_CHAR_ID}_dataset.toml" || fail "single dataset toml" 16
+    grep -q "image_dir = \"/workspace/train/data/$SINGLE_CHAR_ID\"" "$WORK/data/${SINGLE_CHAR_ID}_dataset.toml" \
+      || fail "dataset toml image_dir mismatch for $SINGLE_CHAR_ID" 18
+  else
   fetch "${INPUT_BASE_URL:-}"    "$WORK/inputs/base.safetensors"          || fail "base model fetch" 10
   fetch "${INPUT_CHAR1_URL:-}"   "$WORK/inputs/char1.tar.gz"              || fail "char1 dataset fetch" 11
   fetch "${INPUT_CHAR2_URL:-}"  "$WORK/inputs/char2.tar.gz"             || fail "char2 dataset fetch" 12
@@ -1431,6 +1506,7 @@ main() {
   for c in char1 char2; do
     cp "$WORK/data/$c/dataset.toml" "$WORK/data/${c}_dataset.toml"   || fail "$c dataset toml" 16
   done
+  fi
 
   # --- per-character training (PHASE5-PLAN section 2.2) -------------------
   train_char() { # char trigger
@@ -1481,6 +1557,24 @@ main() {
     fi
     return "$trc"
   }
+  if [ -n "${SINGLE_CHAR_ID:-}" ]; then
+    # [0.4.0] single-char training sequence: train ONLY this character
+    # (same per-character pipeline as the legacy path: train -> raw
+    # evacuation -> EMA -> incremental upload). The partner is never
+    # fetched, trained or uploaded in this mode.
+    if [ "$(remaining_sec)" -le "$RECOVERY_RESERVE_SEC" ]; then
+      fail "time budget: recovery reserve reached before single-char training" 25
+    fi
+    train_char "$SINGLE_CHAR_ID" "$SINGLE_CHAR_ID" || fail "single-char training" 21
+    upload_char_now "$SINGLE_CHAR_ID" || fail "single-char raw evacuation (pre-EMA)" 27
+    if [ "$(remaining_sec)" -gt "$RECOVERY_RESERVE_SEC" ]; then
+      run_ema "$SINGLE_CHAR_ID"
+    else
+      echo "[train] NOTE: recovery reserve reached; EMA skipped for $SINGLE_CHAR_ID, raw checkpoints kept"
+    fi
+    export EMA_OK_FILES
+    upload_char_now "$SINGLE_CHAR_ID" || fail "single-char incremental upload" 27
+  else
   # Recovery reserve gate (finding 4): never START a character whose
   # training would eat the hash+tar+upload+notify reserve.
   if [ "$(remaining_sec)" -le "$RECOVERY_RESERVE_SEC" ]; then
@@ -1518,6 +1612,7 @@ main() {
   fi
   export EMA_OK_FILES
   upload_char_now char2 || fail "char2 incremental upload" 28
+  fi
 
   # --- outputs: done ONLY after remote-verified upload ----------------------
   # 6th fix: the recovery deadline is ENFORCED in main -- if only the
